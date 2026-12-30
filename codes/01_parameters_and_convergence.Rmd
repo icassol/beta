@@ -1,0 +1,462 @@
+---
+title: "Curva de convergencia de la matriz de correlaciones"
+subtitle: "Modelo de gradiente de abundancia — beta-diversidad"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# 1. Setup y configuración
+
+Este chunk define todo lo compartido. Es rápido, se corre siempre.
+
+```{r config}
+paquetes <- c("data.table", "dplyr", "tidyr", "ggplot2", "vegan", "scales")
+faltantes <- paquetes[!paquetes %in% rownames(installed.packages())]
+if (length(faltantes) > 0) install.packages(faltantes)
+
+library(data.table); library(dplyr); library(tidyr)
+library(ggplot2);    library(vegan); library(scales)
+
+set.seed(42)
+
+# --- parámetros del modelo ---
+EPSILON    <- 1e-4
+METODO_COR <- "spearman"
+
+# Tope de pares por proyecto.
+#   30000 -> resultado final (la curva ya está plana mucho antes)
+#   Inf   -> todos los pares posibles (swedish_471 = 110.685; tarda mucho)
+TOPE_PARES <- 30000
+
+# Subí esta versión si cambiás calcular_metricas_par() o EPSILON:
+# fuerza a regenerar el cache en vez de leer métricas viejas.
+# v2 = v1 + pi_pos_pa y pi_neg_pa (capa de presencia/ausencia), con los mismos pares.
+VERSION_METRICAS <- "v2"
+# versión de la que se toman los pares (.m1/.m2) para no cambiarlos entre versiones
+VERSION_PARES    <- "v1"
+
+# El Rmd vive en Mis_Archivos/ y el cache/outputs en la raíz del proyecto:
+# Raiz del proyecto: la carpeta que tiene los datos, data/files_tsv/ (repositorio,
+# con este archivo en codes/) o datos_tsv/ (copia local). Caches y salidas se escriben ahi.
+RAIZ <- Find(function(d) dir.exists(file.path(d, "data", "files_tsv")) ||
+                         dir.exists(file.path(d, "datos_tsv")),
+             c(".", "..", "../.."))
+if (is.null(RAIZ)) stop("No encuentro data/files_tsv/ ni datos_tsv/ aqui ni en las carpetas de arriba")
+DATA_DIR <- if (dir.exists(file.path(RAIZ, "data", "files_tsv"))) {
+  file.path(RAIZ, "data", "files_tsv") } else file.path(RAIZ, "datos_tsv")
+
+CACHE_DIR <- file.path(RAIZ, "cache_metricas")
+OUT_DIR   <- file.path(RAIZ, "outputs_convergencia")
+dir.create(CACHE_DIR, showWarnings = FALSE)
+dir.create(OUT_DIR,   showWarnings = FALSE)
+
+# --- variables, en el orden de los heatmaps ---
+vars_positivas <- c("n_pos", "pi_pos", "scale_pos", "alpha_pos")
+vars_negativas <- c("n_neg", "pi_neg", "scale_neg", "alpha_neg")
+vars_neutras   <- c("Ntotal", "pi0", "n_0", "mass", "mass_0")
+
+vars_parametros <- c(vars_positivas, vars_negativas, vars_neutras)
+vars_distancias <- c("bray", "manhattan", "euclidean", "canberra",
+                     "gower", "altGower", "binomial", "chisq")
+
+# --- proyectos ---
+proyectos <- list(
+  infant_singapore_106   = "https://raw.githubusercontent.com/icassol/beta/main/data/files_tsv/106_infant_singapore.tsv",
+  rural_af_urban_usa_126 = "https://raw.githubusercontent.com/icassol/beta/main/data/files_tsv/126rural_af_urban_usa.tsv",
+  cameroon_147           = "https://raw.githubusercontent.com/icassol/beta/main/data/files_tsv/147_cameroon.tsv",
+  italian_153            = "https://raw.githubusercontent.com/icassol/beta/main/data/files_tsv/153_italian.tsv",
+  lcarb_lfat_161         = "https://raw.githubusercontent.com/icassol/beta/main/data/files_tsv/161_lcarb_lfat.tsv",
+  healthy_fibers_174     = "https://raw.githubusercontent.com/icassol/beta/main/data/files_tsv/174_healthy_fibers.tsv",
+  infant_192             = "https://raw.githubusercontent.com/icassol/beta/main/data/files_tsv/192_infant.tsv",
+  obese_23               = "https://raw.githubusercontent.com/icassol/beta/main/data/files_tsv/23_obese.tsv",
+  citizen_248            = "https://raw.githubusercontent.com/icassol/beta/main/data/files_tsv/248_citizen.tsv",
+  asian_346              = "https://raw.githubusercontent.com/icassol/beta/main/data/files_tsv/346_asian.tsv",
+  hadza_350              = "https://raw.githubusercontent.com/icassol/beta/main/data/files_tsv/350_hadza.tsv",
+  healthy_japanese_367   = "https://raw.githubusercontent.com/icassol/beta/main/data/files_tsv/367_healthy_japanese.tsv",
+  swedish_471            = "https://raw.githubusercontent.com/icassol/beta/main/data/files_tsv/471_swedish.tsv"
+)
+```
+
+# 2. Funciones
+
+También rápido, se corre siempre.
+
+```{r funciones}
+leer_archivo_seguro <- function(url_o_path) {
+  primera <- readLines(url_o_path, n = 1)
+  if (startsWith(trimws(primera), "#")) fread(url_o_path, skip = 1)
+  else fread(url_o_path)
+}
+
+obtener_muestras_validas <- function(archivo) {
+  cand <- colnames(archivo)[-1]
+  cand <- cand[sapply(archivo[, ..cand], is.numeric)]
+  cand <- cand[!duplicated(cand)]
+  sumas <- sapply(cand, function(cn) sum(archivo[[cn]], na.rm = TRUE))
+  cand[sumas > 0]
+}
+
+# Todos los pares posibles, o una muestra aleatoria si supera el tope
+generar_pares <- function(muestras, tope = TOPE_PARES) {
+  n <- length(muestras); total <- choose(n, 2)
+  if (is.infinite(tope) || total <= tope) {
+    return(combn(muestras, 2, simplify = FALSE))
+  }
+  vistos <- new.env(); pares <- vector("list", tope)
+  i <- 0; intentos <- 0
+  while (i < tope && intentos < tope * 50) {
+    idx <- sample.int(n, 2)
+    key <- paste(sort(idx), collapse = "_")
+    intentos <- intentos + 1
+    if (is.null(vistos[[key]])) {
+      vistos[[key]] <- TRUE; i <- i + 1
+      pares[[i]] <- muestras[idx]
+    }
+  }
+  pares[seq_len(i)]
+}
+
+calcular_metricas_par <- function(par_nombres, archivo, epsilon = EPSILON) {
+
+  s1 <- archivo[[par_nombres[1]]]; s2 <- archivo[[par_nombres[2]]]
+  s1[is.na(s1)] <- 0; s2[is.na(s2)] <- 0
+
+  p1 <- s1 / sum(s1); p2 <- s2 / sum(s2)
+  delta   <- p1 - p2
+  delta_f <- delta[!(p1 == 0 & p2 == 0)]
+
+  idx_central <- which(abs(delta_f) <= epsilon)
+  idx_pos     <- which(delta_f >  epsilon)
+  idx_neg     <- which(delta_f < -epsilon)
+  Ntotal <- length(delta_f)
+
+  ajustar <- function(v) {
+    if (length(v) < 2) return(list(scale = 0, alpha = 0))
+    vo <- sort(v, decreasing = TRUE); r <- seq_along(vo)
+    x <- log(r); y <- log(vo)
+    if (var(x) == 0) return(list(scale = 0, alpha = 0))
+    b1 <- cov(x, y) / var(x); b0 <- mean(y) - b1 * mean(x)
+    list(scale = exp(b0), alpha = -b1)
+  }
+  pp <- ajustar(delta_f[idx_pos])
+  pn <- ajustar(abs(delta_f[idx_neg]))
+
+  m <- matrix(c(s1, s2), nrow = 2, byrow = TRUE)
+  d <- function(met) as.numeric(vegdist(m, method = met))
+
+  c(Ntotal = Ntotal,
+    pi0 = length(idx_central) / Ntotal,
+    n_0 = length(idx_central),
+    mass = sum(delta_f[idx_pos]),              # colapsada (mass_pos == mass_neg)
+    mass_0 = sum(abs(delta_f[idx_central])),
+    n_pos = length(idx_pos), pi_pos = length(idx_pos) / Ntotal,
+    scale_pos = pp$scale, alpha_pos = pp$alpha,
+    n_neg = length(idx_neg), pi_neg = length(idx_neg) / Ntotal,
+    scale_neg = pn$scale, alpha_neg = pn$alpha,
+    # capa de presencia/ausencia (v2): taxones sólo en una de las dos muestras,
+    # sobre Ntotal. Sin ε: cuenta estar o no estar. pi0^pa = 1 - la suma.
+    pi_pos_pa = sum(p1 > 0 & p2 == 0) / Ntotal,
+    pi_neg_pa = sum(p1 == 0 & p2 > 0) / Ntotal,
+    bray = d("bray"), manhattan = d("manhattan"), euclidean = d("euclidean"),
+    canberra = d("canberra"), gower = d("gower"), altGower = d("altGower"),
+    binomial = d("binomial"), chisq = d("chisq"))
+}
+
+# Devuelve el data.frame de métricas de un proyecto, usando cache
+obtener_metricas <- function(nombre, url) {
+
+  cache_file <- file.path(
+    CACHE_DIR, paste0(nombre, "_", TOPE_PARES, "_", VERSION_METRICAS, ".rds"))
+
+  if (file.exists(cache_file)) {
+    res <- readRDS(cache_file)
+    cat("   cache |", nrow(res), "pares |",
+        attr(res, "n_muestras"), "muestras\n")
+    return(res)
+  }
+
+  # copia local si existe (fread sobre la URL de GitHub crashea Rscript en Windows)
+  local    <- file.path(DATA_DIR, basename(url))
+  archivo  <- leer_archivo_seguro(if (file.exists(local)) local else url)
+  muestras <- obtener_muestras_validas(archivo)
+
+  # Mismos pares que la versión anterior del cache, si existe: así los caches
+  # derivados (distancias suplementarias, incidencia, exclusivos, rarefacción)
+  # siguen alineados fila a fila.
+  previo <- file.path(CACHE_DIR, paste0(nombre, "_", TOPE_PARES, "_", VERSION_PARES, ".rds"))
+  pares <- if (file.exists(previo)) {
+    p <- readRDS(previo); Map(c, p$.m1, p$.m2)
+  } else generar_pares(muestras)
+
+  cat("   calculando |", length(muestras), "muestras |",
+      choose(length(muestras), 2), "pares posibles |",
+      length(pares), "pares usados\n")
+
+  res <- as.data.frame(do.call(
+    rbind, lapply(pares, calcular_metricas_par, archivo = archivo)))
+
+  # de qué muestras salió cada par: necesario para bootstrap a nivel de
+  # muestra, emparejamiento disjunto, o rastrear pares raros
+  res$.m1 <- vapply(pares, function(p) p[1], character(1))
+  res$.m2 <- vapply(pares, function(p) p[2], character(1))
+
+  cols_num <- setdiff(names(res), c(".m1", ".m2"))
+  res <- res[stats::complete.cases(res[, cols_num]), ]
+
+  attr(res, "n_muestras") <- length(muestras)
+  attr(res, "n_posibles") <- choose(length(muestras), 2)
+  saveRDS(res, cache_file)
+
+  # Los notebooks derivados leen la version anterior del cache (VERSION_PARES): las
+  # mismas filas sin las dos columnas de presencia/ausencia. En una corrida desde cero
+  # no existe, asi que se escribe desde esta.
+  if (!file.exists(previo)) {
+    v1 <- res[, setdiff(names(res), c("pi_pos_pa", "pi_neg_pa"))]
+    attr(v1, "n_muestras") <- attr(res, "n_muestras")
+    attr(v1, "n_posibles") <- attr(res, "n_posibles")
+    saveRDS(v1, previo)
+  }
+  res
+}
+```
+
+# 3. Cálculo pesado — correr UNA sola vez
+
+Este chunk calcula las métricas de todos los pares y las guarda en
+`cache_metricas/`. Es el único paso lento. Una vez generado el cache, las
+corridas siguientes lo leen del disco en segundos.
+
+El cache queda disponible también para los otros análisis (heatmaps,
+ground truth, meta-análisis): no hace falta recalcular nada.
+
+```{r cache, cache=TRUE}
+metricas <- list()
+tiempos  <- list()
+
+for (nm in names(proyectos)) {
+  cat("== ", nm, " ==\n", sep = "")
+  t0 <- Sys.time()
+  metricas[[nm]] <- tryCatch(
+    obtener_metricas(nm, proyectos[[nm]]),
+    error = function(e) { cat("   !! ERROR:", conditionMessage(e), "\n"); NULL })
+  if (!is.null(metricas[[nm]])) {
+    tiempos[[nm]] <- data.frame(
+      proyecto       = nm,
+      muestras       = attr(metricas[[nm]], "n_muestras"),
+      pares_posibles = attr(metricas[[nm]], "n_posibles"),
+      pares_usados   = nrow(metricas[[nm]]),
+      minutos = round(as.numeric(difftime(Sys.time(), t0, units = "mins")), 2))
+  }
+}
+metricas <- metricas[!sapply(metricas, is.null)]
+
+df_resumen <- bind_rows(tiempos)
+write.csv(df_resumen, file.path(OUT_DIR, "resumen_proyectos.csv"), row.names = FALSE)
+knitr::kable(df_resumen)
+```
+
+# 4. Curva de convergencia — rápido, iterable
+
+A partir de acá todo se calcula sobre el cache. Podés correr este chunk y los
+siguientes las veces que quieras sin esperar.
+
+```{r curvas}
+N_NIVELES <- 10   # puntos por curva
+N_REP     <- 10   # repeticiones por nivel
+
+# Opción B: resume TODA la matriz en un número por nivel.
+# diff = |r_parcial - r_final| promediado sobre las celdas.
+# Los niveles llegan al 90% del total: usar el 100% daría diff = 0 por
+# definición y aplastaría la curva.
+curva_convergencia <- function(res, filas, columnas,
+                               n_niveles = N_NIVELES, n_rep = N_REP) {
+
+  filas    <- filas[filas %in% names(res)]
+  columnas <- columnas[columnas %in% names(res)]
+  N <- nrow(res)
+
+  R_final <- suppressWarnings(
+    cor(res[, filas, drop = FALSE], res[, columnas, drop = FALSE],
+        method = METODO_COR, use = "pairwise.complete.obs"))
+
+  tope_nivel <- floor(N * 0.9)
+  if (tope_nivel < 120) return(NULL)
+  niveles <- unique(round(exp(seq(log(100), log(tope_nivel),
+                                  length.out = n_niveles))))
+
+  out <- vector("list", length(niveles) * n_rep); k <- 0
+  for (n in niveles) {
+    for (b in seq_len(n_rep)) {
+      idx <- sample.int(N, n)
+      Rp <- suppressWarnings(
+        cor(res[idx, filas, drop = FALSE], res[idx, columnas, drop = FALSE],
+            method = METODO_COR, use = "pairwise.complete.obs"))
+      dd <- abs(Rp - R_final)
+      k <- k + 1
+      out[[k]] <- data.frame(
+        n_pares    = n,
+        rep        = b,
+        diff_media = mean(dd, na.rm = TRUE),
+        diff_sd    = sd(dd,   na.rm = TRUE),
+        diff_p90   = unname(quantile(dd, 0.9, na.rm = TRUE)),
+        diff_max   = max(dd,  na.rm = TRUE))
+    }
+  }
+  bind_rows(out[seq_len(k)])
+}
+
+curvas <- lapply(names(metricas), function(nm) {
+  cv <- curva_convergencia(metricas[[nm]], vars_parametros, vars_distancias)
+  if (!is.null(cv)) cv$proyecto <- nm
+  cv
+})
+df_curvas <- bind_rows(curvas)
+write.csv(df_curvas, file.path(OUT_DIR, "curvas_convergencia.csv"), row.names = FALSE)
+```
+
+## 4.1 Gráfico principal (los 13 proyectos)
+
+```{r grafico-matriz, fig.width=9, fig.height=5.5}
+DESTACADOS <- c(swedish_471 = "#2a78d6", obese_23 = "#eb6834")
+
+df_plot <- df_curvas %>%
+  group_by(proyecto, n_pares) %>%
+  summarise(diff = mean(diff_media),
+            p90  = mean(diff_p90), .groups = "drop") %>%
+  mutate(destacado = proyecto %in% names(DESTACADOS))
+
+g <- ggplot(df_plot, aes(x = n_pares, group = proyecto)) +
+  geom_ribbon(data = filter(df_plot, destacado),
+              aes(ymin = diff, ymax = p90, fill = proyecto), alpha = 0.18) +
+  geom_line(data = filter(df_plot, !destacado),
+            aes(y = diff), colour = "#b4b2a9", linewidth = 0.45) +
+  geom_line(data = filter(df_plot, destacado),
+            aes(y = diff, colour = proyecto), linewidth = 1) +
+  geom_point(data = filter(df_plot, destacado),
+             aes(y = diff, colour = proyecto), size = 1.8) +
+  scale_colour_manual(values = DESTACADOS, name = NULL) +
+  scale_fill_manual(values = DESTACADOS, guide = "none") +
+  scale_x_log10(labels = scales::comma) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(), legend.position = "bottom") +
+  labs(
+    title = "Convergencia de la matriz de correlaciones",
+    subtitle = paste0("Línea = diferencia media sobre las ",
+                      length(vars_parametros) * length(vars_distancias),
+                      " celdas; banda = hasta el percentil 90 (el 10% de celdas que peor converge)."),
+    x = "N° de pares usados (escala log)",
+    y = "Diferencia respecto de la matriz final")
+
+ggsave(file.path(OUT_DIR, "curva_convergencia_matriz.png"), g,
+       width = 9, height = 5.5, dpi = 300)
+g
+```
+
+## 4.2 Celdas individuales (zoom sobre un proyecto)
+
+Muestra el desvío respecto del valor final, con la **misma escala Y** en los
+cuatro paneles: así se comparan entre sí y se ve dónde cada celda se pega a su
+valor definitivo.
+
+```{r grafico-celdas, fig.width=9, fig.height=6}
+PROYECTO_DETALLE <- "citizen_248"
+CELDAS_DETALLE <- list(
+  c("pi_pos",    "bray"),
+  c("alpha_pos", "canberra"),
+  c("mass",      "bray"),
+  c("n_pos",     "chisq")
+)
+
+curva_celdas <- function(res, celdas, n_niveles = N_NIVELES, n_rep = N_REP) {
+  N <- nrow(res)
+  tope_nivel <- floor(N * 0.9)
+  if (tope_nivel < 120) return(NULL)
+  niveles <- unique(round(exp(seq(log(100), log(tope_nivel), length.out = n_niveles))))
+
+  finales <- sapply(celdas, function(cl)
+    suppressWarnings(cor(res[[cl[1]]], res[[cl[2]]],
+                         method = METODO_COR, use = "complete.obs")))
+
+  out <- list(); k <- 0
+  for (n in niveles) for (b in seq_len(n_rep)) {
+    idx <- sample.int(N, n)
+    for (j in seq_along(celdas)) {
+      cl <- celdas[[j]]
+      rv <- suppressWarnings(cor(res[[cl[1]]][idx], res[[cl[2]]][idx],
+                                 method = METODO_COR, use = "complete.obs"))
+      k <- k + 1
+      out[[k]] <- data.frame(celda = paste0(cl[1], " x ", cl[2]),
+                             n_pares = n, rep = b, r = rv, r_final = finales[j])
+    }
+  }
+  bind_rows(out[seq_len(k)])
+}
+
+cc <- curva_celdas(metricas[[PROYECTO_DETALLE]], CELDAS_DETALLE)
+
+df_c <- cc %>%
+  mutate(desvio = r - r_final) %>%
+  group_by(celda, n_pares) %>%
+  summarise(d_med = mean(desvio), lo = min(desvio),
+            hi = max(desvio), .groups = "drop")
+
+g2 <- ggplot(df_c, aes(x = n_pares, y = d_med)) +
+  geom_hline(yintercept = 0, colour = "grey40", linewidth = 0.4) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), fill = "#2a78d6", alpha = 0.15) +
+  geom_line(colour = "#2a78d6", linewidth = 0.8) +
+  geom_point(colour = "#2a78d6", size = 1.6) +
+  facet_wrap(~ celda) +                 # misma escala Y en los 4 paneles
+  scale_x_log10(labels = scales::comma) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank()) +
+  labs(title = paste0("Celdas individuales - ", PROYECTO_DETALLE),
+       subtitle = "Desvío respecto del valor final. Banda = rango entre repeticiones.",
+       x = "N° de pares usados (escala log)", y = "r parcial - r final")
+
+ggsave(file.path(OUT_DIR, "curva_convergencia_celdas.png"), g2,
+       width = 9, height = 6, dpi = 300)
+g2
+```
+
+## 4.3 Tabla para el paper
+
+Cuánto se aparta la matriz de su valor final en un nivel de referencia.
+Reporta el caso típico (media) y el peor caso (máximo) por proyecto.
+
+```{r tabla}
+N_REFERENCIA <- 2000
+UMBRAL_DIFF  <- 0.02
+
+# nivel disponible más cercano a N_REFERENCIA en cada proyecto
+tabla_ref <- df_curvas %>%
+  group_by(proyecto) %>%
+  filter(abs(n_pares - N_REFERENCIA) == min(abs(n_pares - N_REFERENCIA))) %>%
+  summarise(n_pares_evaluado = first(n_pares),
+            diff_media = round(mean(diff_media), 4),
+            diff_p90   = round(mean(diff_p90),   4),
+            diff_max   = round(mean(diff_max),   4), .groups = "drop")
+
+# a partir de qué n cada proyecto baja del umbral
+tabla_umbral <- df_curvas %>%
+  group_by(proyecto, n_pares) %>%
+  summarise(diff = mean(diff_media), .groups = "drop") %>%
+  filter(diff <= UMBRAL_DIFF) %>%
+  group_by(proyecto) %>%
+  summarise(n_pares_estable = min(n_pares), .groups = "drop")
+
+tabla_final <- df_resumen %>%
+  select(proyecto, muestras, pares_usados) %>%
+  left_join(tabla_ref,    by = "proyecto") %>%
+  left_join(tabla_umbral, by = "proyecto") %>%
+  arrange(muestras)
+
+write.csv(tabla_final, file.path(OUT_DIR, "tabla_convergencia.csv"), row.names = FALSE)
+knitr::kable(tabla_final,
+             caption = paste0("Convergencia por proyecto. n_pares_estable = ",
+                              "primer nivel con diferencia media <= ", UMBRAL_DIFF,
+                              " (NA = nunca lo alcanza con los pares disponibles)."))
+```
+

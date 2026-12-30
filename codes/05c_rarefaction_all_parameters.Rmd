@@ -1,0 +1,159 @@
+---
+title: "Robustez a la rarefacción de los 15 parámetros (y de A y B)"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# 1. Diseño
+
+Para cada parámetro: ρ de Spearman entre su valor con los datos originales y
+su valor después de rarefiar (todas las muestras a la misma profundidad).
+ρ ≈ 1 = el parámetro no depende de cuánto se secuenció.
+
+- Mismos pares, misma profundidad común D (percentil 10 de cada cohorte) y
+  misma semilla (101) que `05a_rarefaction.Rmd` y `05b_rarefaction_presence_absence.Rmd`.
+- Originales: `cache_metricas/` v2 (los 15 parámetros).
+- Rarefiados: la misma lógica que `calcular_metricas_par()` v2.
+- A = pi_pos − pi_neg y B = alpha_pos − alpha_neg, con signo: el orden del par
+  es el mismo antes y después, así que el signo se compara directamente.
+
+```{r config}
+paquetes <- c("data.table", "dplyr", "ggplot2", "vegan")
+faltantes <- paquetes[!paquetes %in% rownames(installed.packages())]
+if (length(faltantes) > 0) install.packages(faltantes)
+library(data.table); library(dplyr); library(ggplot2); library(vegan)
+
+# Raiz del proyecto: la carpeta que tiene los datos, data/files_tsv/ (repositorio,
+# con este archivo en codes/) o datos_tsv/ (copia local). Caches y salidas se escriben ahi.
+RAIZ <- Find(function(d) dir.exists(file.path(d, "data", "files_tsv")) ||
+                         dir.exists(file.path(d, "datos_tsv")),
+             c(".", "..", "../.."))
+if (is.null(RAIZ)) stop("No encuentro data/files_tsv/ ni datos_tsv/ aqui ni en las carpetas de arriba")
+DATA_DIR <- if (dir.exists(file.path(RAIZ, "data", "files_tsv"))) {
+  file.path(RAIZ, "data", "files_tsv") } else file.path(RAIZ, "datos_tsv")
+CACHE_DIR     <- file.path(RAIZ, "cache_metricas")
+CACHE_RAR_DIR <- file.path(RAIZ, "cache_rarefaccion")
+OUT_DIR       <- file.path(RAIZ, "outputs_rarefaccion")
+dir.create(OUT_DIR, showWarnings = FALSE)
+TOPE_PARES <- 30000; EPSILON <- 1e-4
+archivos_tsv <- c(
+  infant_singapore_106 = "106_infant_singapore.tsv", rural_af_urban_usa_126 = "126rural_af_urban_usa.tsv",
+  cameroon_147 = "147_cameroon.tsv", italian_153 = "153_italian.tsv", lcarb_lfat_161 = "161_lcarb_lfat.tsv",
+  healthy_fibers_174 = "174_healthy_fibers.tsv", infant_192 = "192_infant.tsv", obese_23 = "23_obese.tsv",
+  citizen_248 = "248_citizen.tsv", asian_346 = "346_asian.tsv", hadza_350 = "350_hadza.tsv",
+  healthy_japanese_367 = "367_healthy_japanese.tsv", swedish_471 = "471_swedish.tsv")
+PARAMS <- c("Ntotal", "n_pos", "pi_pos", "scale_pos", "alpha_pos", "n_neg", "pi_neg", "scale_neg", "alpha_neg",
+            "mass", "pi_pos_pa", "pi_neg_pa", "n_0", "pi0", "mass_0")
+fisher <- function(r, n) tanh(sum(atanh(pmin(pmax(r, -.9999), .9999)) * (n - 3)) / sum(n - 3))
+```
+
+# 2. Cálculo
+
+```{r calculo, cache=TRUE}
+# Copias de 01_parameters_and_convergence.Rmd (Fase 0: unificar en R/metricas.R)
+leer_archivo_seguro <- function(url_o_path) {
+  primera <- readLines(url_o_path, n = 1)
+  if (startsWith(trimws(primera), "#")) fread(url_o_path, skip = 1) else fread(url_o_path)
+}
+obtener_muestras_validas <- function(archivo) {
+  cand <- colnames(archivo)[-1]
+  cand <- cand[sapply(archivo[, ..cand], is.numeric)]
+  cand <- cand[!duplicated(cand)]
+  cand[sapply(cand, function(cn) sum(archivo[[cn]], na.rm = TRUE)) > 0]
+}
+# los 15 parámetros de calcular_metricas_par() v2, sin las distancias
+parametros_par <- function(s1, s2, epsilon = EPSILON) {
+  p1 <- s1 / sum(s1); p2 <- s2 / sum(s2)
+  keep <- !(p1 == 0 & p2 == 0); p1 <- p1[keep]; p2 <- p2[keep]
+  delta_f <- p1 - p2
+  idx_central <- which(abs(delta_f) <= epsilon)
+  idx_pos <- which(delta_f > epsilon); idx_neg <- which(delta_f < -epsilon)
+  Ntotal <- length(delta_f)
+  ajustar <- function(v) {
+    if (length(v) < 2) return(list(scale = 0, alpha = 0))
+    vo <- sort(v, decreasing = TRUE); x <- log(seq_along(vo)); y <- log(vo)
+    if (var(x) == 0) return(list(scale = 0, alpha = 0))
+    b1 <- cov(x, y) / var(x); b0 <- mean(y) - b1 * mean(x)
+    list(scale = exp(b0), alpha = -b1)
+  }
+  pp <- ajustar(delta_f[idx_pos]); pn <- ajustar(abs(delta_f[idx_neg]))
+  c(Ntotal = Ntotal, pi0 = length(idx_central) / Ntotal, n_0 = length(idx_central),
+    mass = sum(delta_f[idx_pos]), mass_0 = sum(abs(delta_f[idx_central])),
+    n_pos = length(idx_pos), pi_pos = length(idx_pos) / Ntotal, scale_pos = pp$scale, alpha_pos = pp$alpha,
+    n_neg = length(idx_neg), pi_neg = length(idx_neg) / Ntotal, scale_neg = pn$scale, alpha_neg = pn$alpha,
+    pi_pos_pa = sum(p1 > 0 & p2 == 0) / Ntotal, pi_neg_pa = sum(p1 == 0 & p2 > 0) / Ntotal)
+}
+
+estab <- bind_rows(lapply(names(archivos_tsv), function(nm) {
+  rar <- readRDS(file.path(CACHE_RAR_DIR, paste0(nm, "_", TOPE_PARES, "_v1_r1.rds")))
+  m2  <- readRDS(file.path(CACHE_DIR, paste0(nm, "_", TOPE_PARES, "_v2.rds")))
+  pares <- m2[rar$fila, ]                       # v2 tiene las mismas filas que v1
+  usadas <- unique(c(pares$.m1, pares$.m2))
+  archivo <- leer_archivo_seguro(file.path(DATA_DIR, archivos_tsv[[nm]]))
+  X <- as.matrix(archivo[, obtener_muestras_validas(archivo), with = FALSE]); X[is.na(X)] <- 0
+  set.seed(101)                                 # = réplica 1 de 05a_rarefaction.Rmd
+  R <- t(rrarefy(t(X[, usadas]), attr(rar, "D")))
+  rr <- as.data.frame(t(mapply(function(a, b) parametros_par(R[, a], R[, b]), pares$.m1, pares$.m2)))
+  stopifnot(all(rr$Ntotal == rar$Ntotal_r1))    # es la misma rarefacción
+  o <- pares[, PARAMS]
+  o$A <- o$pi_pos - o$pi_neg; o$B <- o$alpha_pos - o$alpha_neg
+  rr$A <- rr$pi_pos - rr$pi_neg; rr$B <- rr$alpha_pos - rr$alpha_neg
+  vars <- c(PARAMS, "A", "B")
+  data.frame(proyecto = nm, n = nrow(pares), parametro = vars,
+             rho = sapply(vars, function(v) cor(o[[v]], rr[[v]], method = "spearman", use = "complete.obs")))
+}))
+```
+
+# 3. Resultados
+
+Si después de rarefiar un parámetro queda constante en todos los pares, ρ no
+se puede calcular (NA). Pasa con mass_0 en las cohortes cuya profundidad común
+es menor que 1/ε = 10 000 lecturas: una lectura ya supera ε, la zona central sólo
+retiene taxones con proporción idéntica (Δ = 0) y mass_0 vale 0 en todos los
+pares. No queda nada del valor original, así que esos casos se cuentan como ρ = 0.
+
+```{r resultados}
+n_constante <- estab %>% dplyr::filter(is.na(rho)) %>% dplyr::count(parametro, name = "cohortes_constantes")
+print(n_constante)
+estab <- estab %>% dplyr::mutate(rho = ifelse(is.na(rho), 0, rho))
+resumen <- estab %>% dplyr::group_by(parametro) %>%
+  dplyr::summarise(rho_min = min(rho), rho = fisher(rho, n), .groups = "drop") %>%
+  dplyr::arrange(dplyr::desc(rho))
+write.csv(estab, file.path(OUT_DIR, "rarefaccion_15_por_cohorte.csv"), row.names = FALSE)
+write.csv(resumen, file.path(OUT_DIR, "rarefaccion_15_resumen.csv"), row.names = FALSE)
+knitr::kable(resumen, digits = 3, caption = "ρ(original, rarefiado), combinado con Fisher z; rho_min = peor cohorte")
+```
+
+# 4. Figura
+
+```{r figura, fig.width=9, fig.height=7}
+central <- c("n_0", "pi0", "mass_0")
+etiquetas <- c(Ntotal = "Ntotal", mass = "mass", n_pos = "n_pos", pi_pos = "pi_pos", n_neg = "n_neg", pi_neg = "pi_neg",
+               scale_pos = "scale_pos", scale_neg = "scale_neg", alpha_pos = "alpha_pos", alpha_neg = "alpha_neg",
+               pi_pos_pa = "pi_pos^pa", pi_neg_pa = "pi_neg^pa", A = "A = pi_pos − pi_neg", B = "B = alpha_pos − alpha_neg",
+               n_0 = "n_0", pi0 = "pi0", mass_0 = "mass_0")
+orden <- resumen$parametro
+fig <- estab %>% dplyr::mutate(grupo = ifelse(parametro %in% central, "Zona central (|Δ| ≤ ε)", "Resto del modelo"),
+                               parametro = factor(parametro, levels = rev(orden), labels = etiquetas[rev(orden)]))
+comb <- resumen %>% dplyr::mutate(grupo = ifelse(parametro %in% central, "Zona central (|Δ| ≤ ε)", "Resto del modelo"),
+                                  parametro = factor(parametro, levels = rev(orden), labels = etiquetas[rev(orden)]))
+g <- ggplot(fig, aes(x = rho, y = parametro, colour = grupo)) +
+  annotate("rect", xmin = 0.9, xmax = 1.01, ymin = -Inf, ymax = Inf, fill = "#2166AC", alpha = 0.07) +
+  geom_point(alpha = 0.45, size = 1.6, position = position_jitter(height = 0.12, width = 0, seed = 1)) +
+  geom_point(data = comb, size = 4, shape = 18) +
+  geom_text(data = comb, aes(x = -0.02, label = sprintf("%.2f", rho)), hjust = 1, size = 3.4, show.legend = FALSE) +
+  scale_colour_manual(values = c("Resto del modelo" = "#2166AC", "Zona central (|Δ| ≤ ε)" = "#D6604D"), name = NULL) +
+  scale_x_continuous(limits = c(-0.15, 1.01), breaks = seq(0, 1, 0.2)) +
+  theme_minimal(base_size = 12) + theme(legend.position = "bottom", panel.grid.minor = element_blank()) +
+  labs(title = "¿Cambian los parámetros si todas las muestras tienen la misma profundidad?",
+       subtitle = paste0("ρ de Spearman entre el valor original y el valor después de rarefiar (1 = no cambia).\n",
+                         "Puntos chicos = cada una de las 13 cohortes; rombo y número = combinado. Franja = ρ ≥ 0.9.\n",
+                         "mass_0: en ", n_constante$cohortes_constantes[n_constante$parametro == "mass_0"],
+                         " de 13 cohortes queda en 0 en todos los pares (cuenta como ρ = 0)."),
+       x = "ρ(original, rarefiado)", y = NULL)
+ggsave(file.path(OUT_DIR, "rarefaccion_15_parametros.png"), g, width = 9, height = 7, dpi = 300)
+g
+```

@@ -1,0 +1,363 @@
+---
+title: "Heatmaps con distribución por proyecto"
+subtitle: "r combinado + desvío entre proyectos + rayita por proyecto"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# 1. Configuración
+
+Lee el cache generado por el Rmd de convergencia. **No recalcula métricas.**
+
+```{r config}
+library(data.table); library(dplyr); library(tidyr)
+library(tibble);     library(ggplot2); library(grid)
+
+set.seed(42)
+
+# El Rmd vive en Mis_Archivos/ y el cache/outputs en la raíz del proyecto:
+# Raiz del proyecto: la carpeta que tiene los datos, data/files_tsv/ (repositorio,
+# con este archivo en codes/) o datos_tsv/ (copia local). Caches y salidas se escriben ahi.
+RAIZ <- Find(function(d) dir.exists(file.path(d, "data", "files_tsv")) ||
+                         dir.exists(file.path(d, "datos_tsv")),
+             c(".", "..", "../.."))
+if (is.null(RAIZ)) stop("No encuentro data/files_tsv/ ni datos_tsv/ aqui ni en las carpetas de arriba")
+DATA_DIR <- if (dir.exists(file.path(RAIZ, "data", "files_tsv"))) {
+  file.path(RAIZ, "data", "files_tsv") } else file.path(RAIZ, "datos_tsv")
+
+CACHE_DIR <- file.path(RAIZ, "cache_metricas")
+OUT_DIR   <- file.path(RAIZ, "outputs_heatmaps")
+dir.create(OUT_DIR, showWarnings = FALSE)
+
+TOPE_PARES       <- 30000     # debe coincidir con el del cache
+VERSION_METRICAS <- "v1"      # idem
+METODO_COR       <- "spearman"
+
+# Cuántos pares usar para calcular cada correlación.
+#   Inf -> todos los del cache
+#   2000 -> submuestra (justificado por la curva de convergencia)
+N_PARES_ANALISIS <- 2000
+
+# --- Cómo se colorean las rayitas ---
+# "significancia" -> IC 95% con emparejamiento disjunto (no cruza 0)
+# "magnitud"      -> |r| >= UMBRAL_MAGNITUD
+MODO_COLOR      <- "significancia"
+N_REP_INDEP     <- 200
+CONF_INDEP      <- 0.95
+UMBRAL_MAGNITUD <- 0.30
+
+ORDEN_BARRAS <- "fijo"        # "fijo" | "magnitud"
+
+COL_SIG   <- "#A63A2E"
+COL_NOSIG <- "#3B4CC0"
+
+# --- Orden fijo de filas y columnas ---
+# intercept_* se omite a propósito: scale = exp(intercept) y, como
+# Spearman trabaja con rangos, ambas filas dan correlaciones idénticas
+# (se puede verificar en la figura anterior: filas dígito por dígito
+# iguales). No aporta información.
+vars_positivas <- c("n_pos", "pi_pos", "scale_pos", "alpha_pos")
+vars_negativas <- c("n_neg", "pi_neg", "scale_neg", "alpha_neg")
+vars_neutras   <- c("Ntotal", "pi0", "n_0", "mass", "mass_0")
+
+vars_distancias <- c("bray", "manhattan", "euclidean", "canberra",
+                     "gower", "altGower", "binomial", "chisq")
+
+proyectos_orden <- c(
+  "infant_singapore_106", "rural_af_urban_usa_126", "cameroon_147",
+  "italian_153", "lcarb_lfat_161", "healthy_fibers_174", "infant_192",
+  "obese_23", "citizen_248", "asian_346", "hadza_350",
+  "healthy_japanese_367", "swedish_471")
+```
+
+# 2. Cargar el cache
+
+```{r cargar}
+cargar_cache <- function(nm) {
+  f <- file.path(CACHE_DIR, paste0(nm, "_", TOPE_PARES, "_", VERSION_METRICAS, ".rds"))
+  if (!file.exists(f)) { warning("Falta cache: ", f); return(NULL) }
+  res <- readRDS(f)
+  if (is.finite(N_PARES_ANALISIS) && nrow(res) > N_PARES_ANALISIS) {
+    res <- res[sample(nrow(res), N_PARES_ANALISIS), ]
+  }
+  res
+}
+
+metricas <- lapply(setNames(proyectos_orden, proyectos_orden), cargar_cache)
+metricas <- metricas[!sapply(metricas, is.null)]
+proyectos_orden <- names(metricas)
+
+data.frame(proyecto = proyectos_orden,
+           pares    = sapply(metricas, nrow),
+           row.names = NULL) |> knitr::kable()
+```
+
+# 3. Correlaciones por proyecto
+
+```{r correlaciones}
+# --- r simple ---
+cor_bloque <- function(df, filas, columnas) {
+  filas    <- filas[filas %in% names(df)]
+  columnas <- columnas[columnas %in% names(df)]
+  suppressWarnings(cor(df[, filas, drop = FALSE], df[, columnas, drop = FALSE],
+                       method = METODO_COR, use = "pairwise.complete.obs"))
+}
+
+# --- significancia con pares disjuntos ---
+# Cada repetición arma un emparejamiento donde cada muestra se usa UNA
+# sola vez: observaciones independientes, sin pseudo-replicación.
+indices_disjuntos <- function(m1, m2) {
+  ord <- sample(length(m1))
+  usados <- new.env(hash = TRUE, parent = emptyenv())
+  keep <- logical(length(m1))
+  for (i in ord) {
+    a <- m1[i]; b <- m2[i]
+    if (!exists(a, envir = usados, inherits = FALSE) &&
+        !exists(b, envir = usados, inherits = FALSE)) {
+      assign(a, TRUE, envir = usados); assign(b, TRUE, envir = usados)
+      keep[i] <- TRUE
+    }
+  }
+  which(keep)
+}
+
+signif_disjunto <- function(df, filas, columnas,
+                            n_rep = N_REP_INDEP, conf = CONF_INDEP) {
+  filas    <- filas[filas %in% names(df)]
+  columnas <- columnas[columnas %in% names(df)]
+  arr <- array(NA_real_, c(length(filas), length(columnas), n_rep),
+               dimnames = list(filas, columnas, NULL))
+  for (b in seq_len(n_rep)) {
+    idx <- indices_disjuntos(df$.m1, df$.m2)
+    if (length(idx) < 10) next
+    sub <- df[idx, , drop = FALSE]
+    arr[, , b] <- suppressWarnings(
+      cor(sub[, filas, drop = FALSE], sub[, columnas, drop = FALSE],
+          method = METODO_COR, use = "pairwise.complete.obs"))
+  }
+  a  <- (1 - conf) / 2
+  lo <- apply(arr, c(1, 2), quantile, probs = a,     na.rm = TRUE)
+  hi <- apply(arr, c(1, 2), quantile, probs = 1 - a, na.rm = TRUE)
+  sig <- (lo > 0 & hi > 0) | (lo < 0 & hi < 0)
+  sig[is.na(lo) | is.na(hi)] <- NA
+  sig
+}
+
+analizar <- function(df, filas, columnas) {
+  out <- list(r = cor_bloque(df, filas, columnas))
+  if (MODO_COLOR == "significancia") {
+    out$sig <- signif_disjunto(df, filas, columnas)
+  }
+  out
+}
+
+bloques <- list(
+  mat1 = list(filas = c(vars_positivas, vars_neutras), cols = vars_distancias),
+  mat2 = list(filas = vars_negativas,                  cols = vars_positivas),
+  mat3 = list(filas = c(vars_negativas, vars_neutras), cols = vars_distancias))
+
+resultados <- lapply(metricas, function(df)
+  lapply(bloques, function(bl) analizar(df, bl$filas, bl$cols)))
+
+n_pares_vec <- sapply(metricas, nrow)
+```
+
+# 4. Combinar entre proyectos: r combinado y **desvío**
+
+El número grande es el r combinado (Fisher z ponderado). El desvío es la
+dispersión de los 13 valores individuales: dice si ese número resume 13
+proyectos parecidos o esconde heterogeneidad.
+
+```{r poolear}
+poolear <- function(nombre_mat) {
+  arr <- simplify2array(lapply(resultados, function(x) x[[nombre_mat]]$r))
+  z <- atanh(pmin(pmax(arr, -0.999999), 0.999999))
+  w <- array(rep(n_pares_vec - 3, each = dim(z)[1] * dim(z)[2]), dim = dim(z))
+  na <- is.na(z); z[na] <- 0; w[na] <- 0
+  sw <- apply(w, c(1, 2), sum)
+  zp <- apply(z * w, c(1, 2), sum) / sw
+  zp[sw == 0] <- NA
+  r <- tanh(zp)
+  dimnames(r) <- dimnames(arr[, , 1])
+  # desvío: SD de los r crudos entre proyectos (misma escala que las rayitas)
+  s <- apply(arr, c(1, 2), sd, na.rm = TRUE)
+  list(r = r, sd = s)
+}
+
+pooled <- lapply(setNames(names(bloques), names(bloques)), poolear)
+```
+
+# 5. Tabla larga (una fila por proyecto × celda)
+
+```{r largo}
+armar_long <- function(nombre_mat, filas, columnas) {
+  filas    <- filas[filas %in% colnames(metricas[[1]])]
+  columnas <- columnas[columnas %in% colnames(metricas[[1]])]
+  do.call(rbind, lapply(names(resultados), function(pr) {
+    B <- resultados[[pr]][[nombre_mat]]
+    g <- expand.grid(fila = filas, columna = columnas,
+                     KEEP.OUT.ATTRS = FALSE, stringsAsFactors = FALSE)
+    g$proyecto <- pr
+    g$r   <- mapply(function(f, c) B$r[f, c], g$fila, g$columna)
+    g$sig <- if (!is.null(B$sig))
+      mapply(function(f, c) B$sig[f, c], g$fila, g$columna) else NA
+    g
+  }))
+}
+
+largos <- lapply(names(bloques), function(nm)
+  armar_long(nm, bloques[[nm]]$filas, bloques[[nm]]$cols))
+names(largos) <- names(bloques)
+```
+
+# 6. Función de gráfico
+
+```{r funcion-grafico}
+graficar <- function(nombre_mat, filas, columnas, titulo,
+                     archivo, ancho = 10, alto = 8) {
+
+  df_long <- largos[[nombre_mat]]
+  P <- pooled[[nombre_mat]]
+  filas    <- filas[filas %in% rownames(P$r)]
+  columnas <- columnas[columnas %in% colnames(P$r)]
+  n_proj   <- length(proyectos_orden)
+
+  if (MODO_COLOR == "magnitud") {
+    et_si <- paste0("|r| >= ", UMBRAL_MAGNITUD)
+    et_no <- paste0("|r| < ",  UMBRAL_MAGNITUD)
+  } else {
+    et_si <- paste0("IC ", round(CONF_INDEP * 100), "% no cruza 0")
+    et_no <- paste0("IC ", round(CONF_INDEP * 100), "% cruza 0")
+  }
+
+  df <- df_long %>%
+    filter(fila %in% filas, columna %in% columnas) %>%
+    mutate(
+      xi = as.numeric(factor(columna, levels = columnas)),
+      yi = as.numeric(factor(fila,    levels = rev(filas))),
+      r_abs = abs(r),
+      pasa = if (MODO_COLOR == "magnitud") !is.na(r) & abs(r) >= UMBRAL_MAGNITUD
+             else !is.na(sig) & sig,
+      grupo = ifelse(pasa, et_si, et_no))
+
+  if (ORDEN_BARRAS == "magnitud") {
+    df <- df %>% group_by(fila, columna) %>%
+      arrange(desc(r_abs), .by_group = TRUE) %>%
+      mutate(k = row_number()) %>% ungroup()
+  } else {
+    df <- df %>% mutate(k = as.numeric(factor(proyecto, levels = proyectos_orden)))
+  }
+
+  CELL_W <- 0.92; CELL_H <- 0.88
+  slot_h <- CELL_H / n_proj; BAR_FR <- 0.70
+
+  df <- df %>% mutate(
+    r_abs = tidyr::replace_na(r_abs, 0),
+    x0 = xi - CELL_W / 2,
+    x1 = x0 + r_abs * CELL_W,
+    ytop = yi + CELL_H / 2 - (k - 1) * slot_h,
+    ybot = ytop - slot_h * BAR_FR)
+
+  # texto: r combinado arriba, desvío abajo
+  df_txt <- as.data.frame(P$r) %>%
+    rownames_to_column("fila") %>%
+    pivot_longer(-fila, names_to = "columna", values_to = "r_pool") %>%
+    left_join(
+      as.data.frame(P$sd) %>% rownames_to_column("fila") %>%
+        pivot_longer(-fila, names_to = "columna", values_to = "sd_pool"),
+      by = c("fila", "columna")) %>%
+    filter(fila %in% filas, columna %in% columnas) %>%
+    mutate(
+      xi = as.numeric(factor(columna, levels = columnas)),
+      yi = as.numeric(factor(fila,    levels = rev(filas))),
+      lab_r  = ifelse(is.na(r_pool),  "", sprintf("%.2f", r_pool)),
+      lab_sd = ifelse(is.na(sd_pool), "", sprintf("\u00b1%.2f", sd_pool)))
+
+  colores <- setNames(c(COL_SIG, COL_NOSIG), c(et_si, et_no))
+
+  g <- ggplot() +
+    geom_rect(data = df_txt,
+              aes(xmin = xi - 0.5, xmax = xi + 0.5,
+                  ymin = yi - 0.5, ymax = yi + 0.5),
+              fill = "white", colour = "grey80", linewidth = 0.3) +
+    geom_rect(data = df,
+              aes(xmin = x0, xmax = x1, ymin = ybot, ymax = ytop, fill = grupo)) +
+    geom_label(data = df_txt, aes(x = xi + 0.25, y = yi + 0.09, label = lab_r),
+               fill = "white", alpha = 0.8, label.size = 0, size = 3.1,
+               fontface = "bold", label.padding = unit(0.08, "lines")) +
+    geom_label(data = df_txt, aes(x = xi + 0.25, y = yi - 0.14, label = lab_sd),
+               fill = "white", alpha = 0.8, label.size = 0, size = 2.4,
+               colour = "grey35", label.padding = unit(0.06, "lines")) +
+    scale_fill_manual(values = colores, name = NULL,
+                      limits = names(colores), drop = FALSE, na.translate = FALSE) +
+    scale_x_continuous(breaks = seq_along(columnas), labels = columnas, expand = c(0, 0)) +
+    scale_y_continuous(breaks = seq_along(filas), labels = rev(filas), expand = c(0, 0)) +
+    coord_cartesian(xlim = c(0.5, length(columnas) + 0.5),
+                    ylim = c(0.5, length(filas) + 0.5)) +
+    theme_minimal(base_size = 11) +
+    theme(panel.grid = element_blank(),
+          axis.text.x = element_text(angle = 45, hjust = 1),
+          legend.position = "bottom",
+          plot.title = element_text(face = "bold", size = 12),
+          plot.subtitle = element_text(size = 8, colour = "grey35")) +
+    labs(title = titulo,
+         subtitle = paste0(
+           "Número = r combinado (Fisher z ponderado); \u00b1 = desvío entre los ",
+           n_proj, " proyectos. Cada rayita = un proyecto, largo = |r| de ese proyecto."),
+         x = NULL, y = NULL)
+
+  ggsave(file.path(OUT_DIR, archivo), g, width = ancho, height = alto, dpi = 300)
+  g
+}
+```
+
+# 7. Los tres gráficos
+
+```{r g1, fig.width=10, fig.height=8}
+graficar("mat1", c(vars_positivas, vars_neutras), vars_distancias,
+         "Positivos y neutros vs. Distancias",
+         "1_positivos_neutros_vs_distancias.png")
+```
+
+```{r g2, fig.width=8, fig.height=6}
+graficar("mat2", vars_negativas, vars_positivas,
+         "Negativos vs. Positivos",
+         "2_negativos_vs_positivos.png", ancho = 8, alto = 6)
+```
+
+```{r g3, fig.width=10, fig.height=8}
+graficar("mat3", c(vars_negativas, vars_neutras), vars_distancias,
+         "Negativos y neutros vs. Distancias",
+         "3_negativos_neutros_vs_distancias.png")
+```
+
+# 8. Tablas
+
+`resumen` ordena las celdas por desvío: arriba quedan aquellas donde el número
+combinado esconde más heterogeneidad entre proyectos.
+
+```{r tablas}
+for (nm in names(largos)) {
+  write.csv(largos[[nm]], file.path(OUT_DIR, paste0("detalle_", nm, ".csv")),
+            row.names = FALSE)
+}
+
+resumen <- bind_rows(lapply(names(largos), function(nm) {
+  largos[[nm]] %>%
+    group_by(fila, columna) %>%
+    summarise(bloque = nm,
+              r_medio = mean(r, na.rm = TRUE),
+              r_sd    = sd(r,   na.rm = TRUE),
+              r_min   = min(r,  na.rm = TRUE),
+              r_max   = max(r,  na.rm = TRUE),
+              n_proy_sig = sum(sig, na.rm = TRUE),
+              .groups = "drop")
+})) %>% arrange(desc(r_sd))
+
+write.csv(resumen, file.path(OUT_DIR, "resumen_dispersion.csv"), row.names = FALSE)
+knitr::kable(head(resumen, 15),
+             caption = "Celdas con mayor dispersión entre proyectos", digits = 3)
+```

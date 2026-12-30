@@ -1,0 +1,117 @@
+
+\textbf{Supplementary Table S1:} Distances implemented in the project according to the \texttt{vegan} R package.
+
+\begin{table}[htbp]
+\centering
+\caption{Distances implemented in the project according to the \texttt{vegan} R package. The table states the transformation and distance formulas applied, followed by the R statement used to generate each distance matrix. The first column contains the name code used throughout the paper.}
+\label{tab:vegan_distances}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{llll}
+\toprule
+\textbf{Name} & \textbf{Transformation} & \textbf{Distance} & \textbf{R code} \\
+\midrule
+chord & normalize & chord & \texttt{vegdist(decostand(asv\_t, "normalize"), "chord")} \\
+chisq & total & chisq & \texttt{vegdist(decostand(asv\_t, "total"), "chisq")} \\
+bray\_log & log2 & bray & \texttt{vegdist(decostand(asv\_t, "log", logbase = 2), "bray")} \\
+bray\_total & total & bray & \texttt{vegdist(decostand(asv\_t, "total"), "bray")} \\
+bray\_hell & hellinger & bray & \texttt{vegdist(decostand(asv\_t, "hellinger"), "bray")} \\
+canberra\_log & log2 & canberra & \texttt{vegdist(decostand(asv\_t, "log", logbase = 2), "canberra")} \\
+canberra\_total & total & canberra & \texttt{vegdist(decostand(asv\_t, "total"), "canberra")} \\
+clark\_log & log2 & clark & \texttt{vegdist(decostand(asv\_t, "log", logbase = 2), "clark")} \\
+clark\_total & total & clark & \texttt{vegdist(decostand(asv\_t, "total"), "clark")} \\
+eucl\_log & log2 & euclidean & \texttt{vegdist(decostand(asv\_t, "log", logbase = 2), "euclidean")} \\
+eucl\_hell & hellinger & euclidean & \texttt{vegdist(decostand(asv\_t, "hellinger"), "euclidean")} \\
+binomial & pa & binomial & \texttt{vegdist(decostand(asv\_t, "pa"), "binomial")} \\
+raup & pa & raup & \texttt{vegdist(decostand(asv\_t, "pa"), "raup")} \\
+mountford & pa & mountford & \texttt{vegdist(decostand(asv\_t, "pa"), "mountford")} \\
+jaccard & pa & jaccard & \texttt{vegdist(decostand(asv\_t, "pa"), "jaccard")} \\
+manhattan\_log & log2 & manhattan & \texttt{vegdist(decostand(asv\_t, "log", logbase = 2), "manhattan")} \\
+manhattan\_total & total & manhattan & \texttt{vegdist(decostand(asv\_t, "total"), "manhattan")} \\
+manhattan\_raw & $\varnothing$ & manhattan & \texttt{vegdist(asv\_t, "manhattan")} \\
+kulc\_log & log2 & kulczynski & \texttt{vegdist(decostand(asv\_t, "log", logbase = 2), "kulczynski")} \\
+kulc\_total & total & kulczynski & \texttt{vegdist(decostand(asv\_t, "total"), "kulczynski")} \\
+kulc\_raw & $\varnothing$ & kulczynski & \texttt{vegdist(asv\_t, "kulczynski")} \\
+cao & $\varnothing$ & cao & \texttt{vegdist(asv\_t, "cao")} \\
+chao & $\varnothing$ & chao & \texttt{vegdist(asv\_t, "chao")} \\
+horn & total & horn & \texttt{vegdist(decostand(asv\_t, "total"), "horn")} \\
+bray\_edger & edgeR & bray & \texttt{vegdist(norm\_counts\_t, method = "bray")} \\
+\bottomrule
+\end{tabular}}
+\vspace{0.5em}
+\begin{flushleft}
+\footnotesize{\textbf{Note:} \texttt{vegdist()} is the R function used to calculate distances, while \texttt{decostand()} is used to normalize the \texttt{asv\_t} data.}
+\end{flushleft}
+\end{table}
+
+\newpage
+
+\textbf{Supplementary figure S2.} Correlation matrix for Distances on the 17 projects.
+
+Figure S1 contains the Spearman correlation coefficents between the 24 distances and Figure S2 show a graph of high-correlation ($r>0.85$) distances . 
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{figures/supp/corrplot_25distancias.png}
+\caption{\textbf{Pairwise correlations between $\beta$-diversity distance metrics.}
+    Spearman correlation coefficients ($\rho$) were calculated between distance matrices obtained from the $\beta$-diversity metrics stated in Supplementary Table S1, on the 17 projects across all samples. Blue intensity indicates positive correlation, while red indicates negative correlation,
+    with the scale bar representing $\rho$ from $-1$ to $+1$. 
+    The strong correlations observed among abundance-based distances 
+    (e.g., \texttt{Bray\_total}, \texttt{Canberra\_total}, \texttt{Clark\_total}) 
+    reveal that these metrics capture similar compositional gradients, whereas presence–absence and null-model–adjusted distances (e.g., \texttt{Raup}, \texttt{Mountford}) form distinct clusters, reflecting different underlying mathematical assumptions and ecological interpretations.}
+    \label{fig:corrplot_25distancias}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{figures/supp/graph_8dists.png}
+\caption{\textbf{High-correlation graph ($r>0.85$) of distance metrics.}
+Graph derived from a binary adjacency matrix constructed from the inter-metric Pearson correlation matrix. Undirected edges denote pairs with $r>0.85$ (self-loops omitted). The network separates into eight connected components (``islands''): six isolated nodes (metrics that do not exceed the threshold with any other---i.e., idiosyncratic behavior) and two multi-node components that group sets of strongly co-varying metrics. Node positions come from a force-directed layout for readability; the key information is the connectivity pattern and the segmentation imposed by the $0.85$ threshold.}
+    \label{fig:graph_8dists}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{figures/supp/clustering_8dists.png}
+\caption{\textbf{Hierarchical clustering of distance metrics (single linkage).}
+The dendrogram was built from the inter-metric Pearson correlation matrix by converting correlations to Euclidean dissimilarities using
+\(d=\sqrt{2\,(1-r)}\).
+We applied \textit{single-linkage} agglomeration and cut the tree at
+\(h=d_{\mathrm{cut}}=\sqrt{2\,(1-0.85)}\approx0.548\)(dashed red line), that is the equivalent to the connectivity rule used in the correlation-threshold graph (\(r>0.85\)): the resulting clusters reproduce the same “islands” obtained from the binary adjacency matrix.}
+    \label{fig:graph_8dists}
+\end{figure}
+
+\newpage
+
+%Acá tenemos un problema porque estamos recomendando manhattan_log para turnover y despues lo volvemos a recomendar como estimador de dobles ceros... 
+\paragraph{Turnover quantification.} In case the analytical goal is to quantify the appearance or disappearance of taxa between samples (\textit{turnover}), log-transformed Manhattan (Manhattan\_log) and Mountford index provide the most interpretable and biologically consistent representation of this phenomenon across heterogeneous datasets. Figure~\ref{fig:turnover-panels} contains an empirical analysis that support this suggestion since it shows the correspondence between sample-wise turnover (the number of taxa present in exactly one of two samples) and the eight selected $\beta$ diversity distance metrics. Panel~A shows that, across all projects, the distance matrices derived from presence-absence formulations (e.g., Mountford, Raup, and Chao) consistently show stronger positive correlations with turnover than abundance-weighted  metrics such as Bray–Curtis or Manhattan (raw). The highest and most stable correlations  were observed for the Manhattan\_log distance and the Mountford index, both of  which capture differences dominated by shared and unique presences rather than by abundance gradients. Panel~B aggregates these results through a random-effects meta-analysis, confirming that the pooled effect size (Spearman’s $\rho$) is markedly higher  for Mountford ($\rho \approx 0.8$) and Manhattan\_log ($\rho \approx 0.95$) compared with other metrics. 
+
+\begin{figure}[!htbp]
+  \centering
+  % --- Panel A ---
+  \begin{subfigure}[t]{0.49\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/heatmap_turnover_vs_distances.png}
+    \caption{}\label{fig:turnover-heatmap}
+  \end{subfigure}
+  \hfill
+  % --- Panel B ---
+  \begin{subfigure}[t]{0.49\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/forest_overall_by_distance.png}
+    \caption{}\label{fig:turnover-forest}
+  \end{subfigure}
+
+  \caption{\textbf{Association between turnover and distance metrics across projects.}
+  \textbf{(A)} Heatmap of Spearman’s correlation ($\rho$) between pairwise turnover
+  (taxa present in exactly one of two samples) and each $\beta$-diversity distance,
+  computed within each project. Colors encode the magnitude and sign of $\rho$
+  (see color bar); darker hues indicate stronger associations.
+  \textbf{(B)} Random-effects meta-analysis (DerSimonian–Laird) of the same correlations
+  aggregated across projects. Points show pooled $\rho$ with 95\% confidence intervals;
+  the vertical dashed line marks $\rho=0$. Distances are ordered by pooled effect size.
+  Together, the panels reveal which metrics are most aligned with turnover structure
+  (i.e., appearance/disappearance of taxa) versus those comparatively insensitive to it.}
+  \label{fig:turnover-panels}S
+\end{figure}
+
+\FloatBarrier % vacía la cola antes de la figura múltiple

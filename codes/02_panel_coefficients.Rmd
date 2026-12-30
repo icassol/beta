@@ -1,0 +1,510 @@
+---
+title: "Heatmaps con distribución por proyecto — set suplementario de distancias"
+subtitle: "Raup, Cao, Chao, Manhattan_raw, Chisq, Mountford, Bray_edgeR, Manhattan_log"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# 1. Configuración
+
+Los 13 parámetros del modelo se leen del cache principal (`cache_metricas/`):
+**no se recalculan**. Lo único que se calcula acá son las 8 distancias
+nuevas, que van a su propio cache (`cache_distancias_suppl/`).
+
+Las distancias salen de la Tabla 5 del *Supplementary material*. Cada una se
+calcula sobre la **matriz completa del proyecto**, como en el paper, y después
+se extrae el valor de cada par del cache. Esto importa para `chisq` (usa las
+masas de columna de toda la cohorte) y para `bray_edger` (TMM normaliza contra
+una muestra de referencia): calculadas sobre 2 filas darían otra cosa.
+
+```{r config}
+library(data.table); library(dplyr); library(tidyr)
+library(tibble);     library(ggplot2); library(grid)
+library(vegan);      library(edgeR)
+
+set.seed(42)
+
+# Raiz del proyecto: la carpeta que tiene los datos, data/files_tsv/ (repositorio,
+# con este archivo en codes/) o datos_tsv/ (copia local). Caches y salidas se escriben ahi.
+RAIZ <- Find(function(d) dir.exists(file.path(d, "data", "files_tsv")) ||
+                         dir.exists(file.path(d, "datos_tsv")),
+             c(".", "..", "../.."))
+if (is.null(RAIZ)) stop("No encuentro data/files_tsv/ ni datos_tsv/ aqui ni en las carpetas de arriba")
+DATA_DIR <- if (dir.exists(file.path(RAIZ, "data", "files_tsv"))) {
+  file.path(RAIZ, "data", "files_tsv") } else file.path(RAIZ, "datos_tsv")
+CACHE_DIR      <- file.path(RAIZ, "cache_metricas")          # cache principal (13 parámetros)
+CACHE_DIST_DIR <- file.path(RAIZ, "cache_distancias_suppl")  # cache de las distancias nuevas
+OUT_DIR        <- file.path(RAIZ, "outputs_heatmaps_suppl")
+for (d in c(CACHE_DIST_DIR, DATA_DIR, OUT_DIR)) dir.create(d, showWarnings = FALSE)
+
+TOPE_PARES       <- 30000     # debe coincidir con el del cache principal
+VERSION_METRICAS <- "v1"      # idem
+# Subí esta versión si cambiás calcular_distancias_proyecto() o la
+# normalización de edgeR: fuerza a regenerar el cache de distancias.
+VERSION_DIST     <- "s1"
+METODO_COR       <- "spearman"
+
+# Mismo valor que 04_correlations_by_cohort.Rmd (justificado por la curva de
+# convergencia). Inf -> todos los pares del cache.
+N_PARES_ANALISIS <- 2000
+
+# --- Cómo se colorean las rayitas (igual que en las figuras 1 y 3) ---
+MODO_COLOR      <- "significancia"
+N_REP_INDEP     <- 200
+CONF_INDEP      <- 0.95
+UMBRAL_MAGNITUD <- 0.30
+ORDEN_BARRAS    <- "fijo"
+
+COL_SIG   <- "#A63A2E"
+COL_NOSIG <- "#3B4CC0"
+
+# --- Orden fijo de filas y columnas ---
+# Filas idénticas a las figuras 1 y 3 para poder compararlas lado a lado.
+vars_positivas  <- c("n_pos", "pi_pos", "scale_pos", "alpha_pos")
+vars_negativas  <- c("n_neg", "pi_neg", "scale_neg", "alpha_neg")
+vars_neutras    <- c("Ntotal", "pi0", "n_0", "mass", "mass_0")
+vars_parametros <- c(vars_positivas, vars_negativas, vars_neutras)
+
+vars_distancias <- c("raup", "cao", "chao", "manhattan_raw",
+                     "chisq", "mountford", "bray_edger", "manhattan_log")
+
+URL_BASE <- "https://raw.githubusercontent.com/icassol/beta/main/data/files_tsv/"
+archivos_tsv <- c(
+  infant_singapore_106   = "106_infant_singapore.tsv",
+  rural_af_urban_usa_126 = "126rural_af_urban_usa.tsv",
+  cameroon_147           = "147_cameroon.tsv",
+  italian_153            = "153_italian.tsv",
+  lcarb_lfat_161         = "161_lcarb_lfat.tsv",
+  healthy_fibers_174     = "174_healthy_fibers.tsv",
+  infant_192             = "192_infant.tsv",
+  obese_23               = "23_obese.tsv",
+  citizen_248            = "248_citizen.tsv",
+  asian_346              = "346_asian.tsv",
+  hadza_350              = "350_hadza.tsv",
+  healthy_japanese_367   = "367_healthy_japanese.tsv",
+  swedish_471            = "471_swedish.tsv")
+
+proyectos_orden <- c(
+  "infant_singapore_106", "rural_af_urban_usa_126", "cameroon_147",
+  "italian_153", "lcarb_lfat_161", "healthy_fibers_174", "infant_192",
+  "obese_23", "citizen_248", "asian_346", "hadza_350",
+  "healthy_japanese_367", "swedish_471")
+```
+
+# 2. Funciones de datos y distancias
+
+```{r funciones-datos}
+# Copias de 01_parameters_and_convergence.Rmd: deben dar exactamente las mismas muestras
+# que generaron el cache principal. Unificar en R/metricas.R (Fase 0).
+leer_archivo_seguro <- function(url_o_path) {
+  primera <- readLines(url_o_path, n = 1)
+  if (startsWith(trimws(primera), "#")) fread(url_o_path, skip = 1)
+  else fread(url_o_path)
+}
+
+obtener_muestras_validas <- function(archivo) {
+  cand <- colnames(archivo)[-1]
+  cand <- cand[sapply(archivo[, ..cand], is.numeric)]
+  cand <- cand[!duplicated(cand)]
+  sumas <- sapply(cand, function(cn) sum(archivo[[cn]], na.rm = TRUE))
+  cand[sumas > 0]
+}
+
+# Descarga el .tsv una sola vez y devuelve la ruta local
+ruta_local <- function(nombre) {
+  f <- file.path(DATA_DIR, archivos_tsv[[nombre]])
+  if (!file.exists(f)) {
+    download.file(paste0(URL_BASE, archivos_tsv[[nombre]]), f,
+                  mode = "wb", quiet = TRUE)
+  }
+  f
+}
+
+# edgeR: TMM + CPM. El Supplementary material no documenta cómo se armó
+# norm_counts_t (y el repo icassol/beta no trae ese script): se usa la
+# normalización por defecto de edgeR.
+normalizar_edger <- function(asv_t) {
+  dge <- edgeR::DGEList(counts = t(asv_t))            # edgeR: taxones x muestras
+  dge <- edgeR::calcNormFactors(dge, method = "TMM")
+  t(edgeR::cpm(dge))                                  # vuelve a muestras x taxones
+}
+
+# Tabla 5 del Supplementary material, línea por línea.
+# asv_t = matriz muestras x taxones, conteos crudos.
+calcular_distancias_proyecto <- function(asv_t) {
+  list(
+    raup          = vegdist(decostand(asv_t, "pa"), method = "raup"),
+    cao           = vegdist(asv_t, method = "cao"),
+    chao          = vegdist(asv_t, method = "chao"),
+    manhattan_raw = vegdist(asv_t, method = "manhattan"),
+    chisq         = vegdist(decostand(asv_t, "total"), method = "chisq"),
+    mountford     = vegdist(decostand(asv_t, "pa"), method = "mountford"),
+    bray_edger    = vegdist(normalizar_edger(asv_t), method = "bray"),
+    manhattan_log = vegdist(decostand(asv_t, "log", logbase = 2),
+                            method = "manhattan"))
+}
+
+# Devuelve las 8 distancias para los mismos pares (y en el mismo orden de
+# filas) que el cache principal, usando su propio cache.
+obtener_distancias <- function(nombre) {
+  sufijo <- paste0(nombre, "_", TOPE_PARES, "_", VERSION_METRICAS)
+  f_main <- file.path(CACHE_DIR, paste0(sufijo, ".rds"))
+  f_dist <- file.path(CACHE_DIST_DIR, paste0(sufijo, "_", VERSION_DIST, ".rds"))
+
+  if (file.exists(f_dist)) return(readRDS(f_dist))
+  if (!file.exists(f_main)) { warning("Falta cache principal: ", f_main); return(NULL) }
+
+  pares    <- readRDS(f_main)[, c(".m1", ".m2")]
+  archivo  <- leer_archivo_seguro(ruta_local(nombre))
+  muestras <- obtener_muestras_validas(archivo)
+
+  faltan <- setdiff(c(pares$.m1, pares$.m2), muestras)
+  if (length(faltan) > 0) {
+    stop(nombre, ": ", length(faltan), " muestras del cache no están en el .tsv")
+  }
+
+  asv_t <- t(as.matrix(archivo[, ..muestras]))
+  asv_t[is.na(asv_t)] <- 0
+
+  if (!all(asv_t == round(asv_t))) {
+    warning(nombre, ": conteos no enteros; chao y cao asumen enteros")
+  }
+
+  mats <- lapply(calcular_distancias_proyecto(asv_t), as.matrix)
+  idx  <- cbind(pares$.m1, pares$.m2)
+  res  <- as.data.frame(lapply(mats, function(M) M[idx]))
+  res$.m1 <- pares$.m1
+  res$.m2 <- pares$.m2
+
+  saveRDS(res, f_dist)
+  res
+}
+```
+
+# 3. Cálculo pesado — correr UNA sola vez
+
+Calcula las 8 matrices de distancia por proyecto y guarda en
+`cache_distancias_suppl/` los valores de los pares del cache principal.
+Las corridas siguientes lo leen del disco.
+
+```{r cache-distancias, cache=TRUE}
+distancias <- lapply(setNames(proyectos_orden, proyectos_orden), function(nm) {
+  cat(nm, "\n")
+  obtener_distancias(nm)
+})
+distancias <- distancias[!sapply(distancias, is.null)]
+```
+
+# 4. Validación
+
+Dos chequeos antes de graficar:
+
+- **Alineación.** `manhattan_raw` es la misma fórmula sobre los mismos conteos
+  que la columna `manhattan` del cache principal: tiene que coincidir
+  exactamente. Si no, los pares quedaron desalineados.
+- **Valores no finitos** por distancia (p. ej. `chisq` con taxones de suma cero,
+  o pares de muestras idénticas).
+
+```{r validacion}
+validacion <- do.call(rbind, lapply(names(distancias), function(nm) {
+  main <- readRDS(file.path(CACHE_DIR, paste0(nm, "_", TOPE_PARES, "_",
+                                             VERSION_METRICAS, ".rds")))
+  dist <- distancias[[nm]]
+  stopifnot(identical(main$.m1, dist$.m1), identical(main$.m2, dist$.m2))
+  data.frame(
+    proyecto      = nm,
+    pares         = nrow(dist),
+    dif_manhattan = max(abs(dist$manhattan_raw - main$manhattan)),
+    no_finitos    = sum(!is.finite(as.matrix(dist[, vars_distancias]))))
+}))
+knitr::kable(validacion, digits = 6)
+stopifnot(all(validacion$dif_manhattan < 1e-6))
+```
+
+# 5. Unir parámetros + distancias y submuestrear
+
+```{r cargar}
+cargar_proyecto <- function(nm) {
+  main <- readRDS(file.path(CACHE_DIR, paste0(nm, "_", TOPE_PARES, "_",
+                                             VERSION_METRICAS, ".rds")))
+  # Solo los 13 parámetros del cache principal: sus distancias viejas
+  # (incluido otro 'chisq', calculado sobre 2 filas y conteos crudos)
+  # no entran en este análisis.
+  df <- cbind(main[, vars_parametros], distancias[[nm]])
+  if (is.finite(N_PARES_ANALISIS) && nrow(df) > N_PARES_ANALISIS) {
+    df <- df[sample(nrow(df), N_PARES_ANALISIS), ]
+  }
+  df
+}
+
+# Misma semilla y mismo orden de proyectos que 04_correlations_by_cohort.Rmd:
+# se eligen exactamente los mismos 2000 pares, así las filas son
+# comparables con las figuras 1 y 3 originales.
+set.seed(42)
+metricas <- lapply(setNames(names(distancias), names(distancias)), cargar_proyecto)
+proyectos_orden <- names(metricas)
+
+data.frame(proyecto = proyectos_orden,
+           pares    = sapply(metricas, nrow),
+           row.names = NULL) |> knitr::kable()
+```
+
+# 6. Correlaciones por proyecto
+
+Mismo procedimiento que `04_correlations_by_cohort.Rmd`: Spearman por proyecto y
+significancia por emparejamiento disjunto (cada muestra una sola vez por
+repetición, IC percentil).
+
+```{r correlaciones}
+cor_bloque <- function(df, filas, columnas) {
+  filas    <- filas[filas %in% names(df)]
+  columnas <- columnas[columnas %in% names(df)]
+  suppressWarnings(cor(df[, filas, drop = FALSE], df[, columnas, drop = FALSE],
+                       method = METODO_COR, use = "pairwise.complete.obs"))
+}
+
+indices_disjuntos <- function(m1, m2) {
+  ord <- sample(length(m1))
+  usados <- new.env(hash = TRUE, parent = emptyenv())
+  keep <- logical(length(m1))
+  for (i in ord) {
+    a <- m1[i]; b <- m2[i]
+    if (!exists(a, envir = usados, inherits = FALSE) &&
+        !exists(b, envir = usados, inherits = FALSE)) {
+      assign(a, TRUE, envir = usados); assign(b, TRUE, envir = usados)
+      keep[i] <- TRUE
+    }
+  }
+  which(keep)
+}
+
+signif_disjunto <- function(df, filas, columnas,
+                            n_rep = N_REP_INDEP, conf = CONF_INDEP) {
+  filas    <- filas[filas %in% names(df)]
+  columnas <- columnas[columnas %in% names(df)]
+  arr <- array(NA_real_, c(length(filas), length(columnas), n_rep),
+               dimnames = list(filas, columnas, NULL))
+  for (b in seq_len(n_rep)) {
+    idx <- indices_disjuntos(df$.m1, df$.m2)
+    if (length(idx) < 10) next
+    sub <- df[idx, , drop = FALSE]
+    arr[, , b] <- suppressWarnings(
+      cor(sub[, filas, drop = FALSE], sub[, columnas, drop = FALSE],
+          method = METODO_COR, use = "pairwise.complete.obs"))
+  }
+  a  <- (1 - conf) / 2
+  lo <- apply(arr, c(1, 2), quantile, probs = a,     na.rm = TRUE)
+  hi <- apply(arr, c(1, 2), quantile, probs = 1 - a, na.rm = TRUE)
+  sig <- (lo > 0 & hi > 0) | (lo < 0 & hi < 0)
+  sig[is.na(lo) | is.na(hi)] <- NA
+  sig
+}
+
+analizar <- function(df, filas, columnas) {
+  out <- list(r = cor_bloque(df, filas, columnas))
+  if (MODO_COLOR == "significancia") {
+    out$sig <- signif_disjunto(df, filas, columnas)
+  }
+  out
+}
+
+bloques <- list(
+  pos = list(filas = c(vars_positivas, vars_neutras), cols = vars_distancias),
+  neg = list(filas = c(vars_negativas, vars_neutras), cols = vars_distancias))
+
+resultados <- lapply(metricas, function(df)
+  lapply(bloques, function(bl) analizar(df, bl$filas, bl$cols)))
+
+n_pares_vec <- sapply(metricas, nrow)
+```
+
+# 7. Combinar entre proyectos: r combinado y desvío
+
+Fisher z ponderado por `n_pares − 3`; nunca promedio de r crudo.
+
+```{r poolear}
+poolear <- function(nombre_mat) {
+  arr <- simplify2array(lapply(resultados, function(x) x[[nombre_mat]]$r))
+  z <- atanh(pmin(pmax(arr, -0.999999), 0.999999))
+  w <- array(rep(n_pares_vec - 3, each = dim(z)[1] * dim(z)[2]), dim = dim(z))
+  na <- is.na(z); z[na] <- 0; w[na] <- 0
+  sw <- apply(w, c(1, 2), sum)
+  zp <- apply(z * w, c(1, 2), sum) / sw
+  zp[sw == 0] <- NA
+  r <- tanh(zp)
+  dimnames(r) <- dimnames(arr[, , 1])
+  s <- apply(arr, c(1, 2), sd, na.rm = TRUE)
+  list(r = r, sd = s)
+}
+
+pooled <- lapply(setNames(names(bloques), names(bloques)), poolear)
+```
+
+# 8. Tabla larga (una fila por proyecto × celda)
+
+```{r largo}
+armar_long <- function(nombre_mat, filas, columnas) {
+  do.call(rbind, lapply(names(resultados), function(pr) {
+    B <- resultados[[pr]][[nombre_mat]]
+    g <- expand.grid(fila = filas, columna = columnas,
+                     KEEP.OUT.ATTRS = FALSE, stringsAsFactors = FALSE)
+    g$proyecto <- pr
+    g$r   <- mapply(function(f, c) B$r[f, c], g$fila, g$columna)
+    g$sig <- if (!is.null(B$sig))
+      mapply(function(f, c) B$sig[f, c], g$fila, g$columna) else NA
+    g
+  }))
+}
+
+largos <- lapply(setNames(names(bloques), names(bloques)), function(nm)
+  armar_long(nm, bloques[[nm]]$filas, bloques[[nm]]$cols))
+```
+
+# 9. Función de gráfico
+
+Misma función que `04_correlations_by_cohort.Rmd`, con prefijos `dplyr::`
+explícitos.
+
+```{r funcion-grafico}
+graficar <- function(nombre_mat, filas, columnas, titulo,
+                     archivo, ancho = 10, alto = 8) {
+
+  df_long <- largos[[nombre_mat]]
+  P <- pooled[[nombre_mat]]
+  filas    <- filas[filas %in% rownames(P$r)]
+  columnas <- columnas[columnas %in% colnames(P$r)]
+  n_proj   <- length(proyectos_orden)
+
+  if (MODO_COLOR == "magnitud") {
+    et_si <- paste0("|r| >= ", UMBRAL_MAGNITUD)
+    et_no <- paste0("|r| < ",  UMBRAL_MAGNITUD)
+  } else {
+    et_si <- paste0("IC ", round(CONF_INDEP * 100), "% no cruza 0")
+    et_no <- paste0("IC ", round(CONF_INDEP * 100), "% cruza 0")
+  }
+
+  df <- df_long %>%
+    dplyr::filter(fila %in% filas, columna %in% columnas) %>%
+    dplyr::mutate(
+      xi = as.numeric(factor(columna, levels = columnas)),
+      yi = as.numeric(factor(fila,    levels = rev(filas))),
+      r_abs = abs(r),
+      pasa = if (MODO_COLOR == "magnitud") !is.na(r) & abs(r) >= UMBRAL_MAGNITUD
+             else !is.na(sig) & sig,
+      grupo = ifelse(pasa, et_si, et_no))
+
+  if (ORDEN_BARRAS == "magnitud") {
+    df <- df %>% dplyr::group_by(fila, columna) %>%
+      dplyr::arrange(dplyr::desc(r_abs), .by_group = TRUE) %>%
+      dplyr::mutate(k = dplyr::row_number()) %>% dplyr::ungroup()
+  } else {
+    df <- df %>% dplyr::mutate(k = as.numeric(factor(proyecto, levels = proyectos_orden)))
+  }
+
+  CELL_W <- 0.92; CELL_H <- 0.88
+  slot_h <- CELL_H / n_proj; BAR_FR <- 0.70
+
+  df <- df %>% dplyr::mutate(
+    r_abs = tidyr::replace_na(r_abs, 0),
+    x0 = xi - CELL_W / 2,
+    x1 = x0 + r_abs * CELL_W,
+    ytop = yi + CELL_H / 2 - (k - 1) * slot_h,
+    ybot = ytop - slot_h * BAR_FR)
+
+  # texto: r combinado arriba, desvío abajo
+  df_txt <- as.data.frame(P$r) %>%
+    tibble::rownames_to_column("fila") %>%
+    tidyr::pivot_longer(-fila, names_to = "columna", values_to = "r_pool") %>%
+    dplyr::left_join(
+      as.data.frame(P$sd) %>% tibble::rownames_to_column("fila") %>%
+        tidyr::pivot_longer(-fila, names_to = "columna", values_to = "sd_pool"),
+      by = c("fila", "columna")) %>%
+    dplyr::filter(fila %in% filas, columna %in% columnas) %>%
+    dplyr::mutate(
+      xi = as.numeric(factor(columna, levels = columnas)),
+      yi = as.numeric(factor(fila,    levels = rev(filas))),
+      lab_r  = ifelse(is.na(r_pool),  "", sprintf("%.2f", r_pool)),
+      lab_sd = ifelse(is.na(sd_pool), "", sprintf("±%.2f", sd_pool)))
+
+  colores <- setNames(c(COL_SIG, COL_NOSIG), c(et_si, et_no))
+
+  g <- ggplot() +
+    geom_rect(data = df_txt,
+              aes(xmin = xi - 0.5, xmax = xi + 0.5,
+                  ymin = yi - 0.5, ymax = yi + 0.5),
+              fill = "white", colour = "grey80", linewidth = 0.3) +
+    geom_rect(data = df,
+              aes(xmin = x0, xmax = x1, ymin = ybot, ymax = ytop, fill = grupo)) +
+    geom_label(data = df_txt, aes(x = xi + 0.25, y = yi + 0.09, label = lab_r),
+               fill = "white", alpha = 0.8, label.size = 0, size = 3.1,
+               fontface = "bold", label.padding = unit(0.08, "lines")) +
+    geom_label(data = df_txt, aes(x = xi + 0.25, y = yi - 0.14, label = lab_sd),
+               fill = "white", alpha = 0.8, label.size = 0, size = 2.4,
+               colour = "grey35", label.padding = unit(0.06, "lines")) +
+    scale_fill_manual(values = colores, name = NULL,
+                      limits = names(colores), drop = FALSE, na.translate = FALSE) +
+    scale_x_continuous(breaks = seq_along(columnas), labels = columnas, expand = c(0, 0)) +
+    scale_y_continuous(breaks = seq_along(filas), labels = rev(filas), expand = c(0, 0)) +
+    coord_cartesian(xlim = c(0.5, length(columnas) + 0.5),
+                    ylim = c(0.5, length(filas) + 0.5)) +
+    theme_minimal(base_size = 11) +
+    theme(panel.grid = element_blank(),
+          axis.text.x = element_text(angle = 45, hjust = 1),
+          legend.position = "bottom",
+          plot.title = element_text(face = "bold", size = 12),
+          plot.subtitle = element_text(size = 8, colour = "grey35")) +
+    labs(title = titulo,
+         subtitle = paste0(
+           "Número = r combinado (Fisher z ponderado); ± = desvío entre los ",
+           n_proj, " proyectos. Cada rayita = un proyecto, largo = |r| de ese proyecto."),
+         x = NULL, y = NULL)
+
+  ggsave(file.path(OUT_DIR, archivo), g, width = ancho, height = alto, dpi = 300)
+  g
+}
+```
+
+# 10. Los dos gráficos
+
+```{r g-pos, fig.width=10, fig.height=8}
+graficar("pos", c(vars_positivas, vars_neutras), vars_distancias,
+         "Positivos y neutros vs. Distancias",
+         "1s_positivos_neutros_vs_distancias_suppl.png")
+```
+
+```{r g-neg, fig.width=10, fig.height=8}
+graficar("neg", c(vars_negativas, vars_neutras), vars_distancias,
+         "Negativos y neutros vs. Distancias",
+         "3s_negativos_neutros_vs_distancias_suppl.png")
+```
+
+# 11. Tablas
+
+`resumen` ordena las celdas por desvío: arriba quedan aquellas donde el número
+combinado esconde más heterogeneidad entre proyectos.
+
+```{r tablas}
+for (nm in names(largos)) {
+  write.csv(largos[[nm]], file.path(OUT_DIR, paste0("detalle_", nm, ".csv")),
+            row.names = FALSE)
+}
+
+resumen <- dplyr::bind_rows(lapply(names(largos), function(nm) {
+  largos[[nm]] %>%
+    dplyr::group_by(fila, columna) %>%
+    dplyr::summarise(bloque = nm,
+                     r_medio = mean(r, na.rm = TRUE),
+                     r_sd    = sd(r,   na.rm = TRUE),
+                     r_min   = min(r,  na.rm = TRUE),
+                     r_max   = max(r,  na.rm = TRUE),
+                     n_proy_sig = sum(sig, na.rm = TRUE),
+                     .groups = "drop")
+})) %>% dplyr::arrange(dplyr::desc(r_sd))
+
+write.csv(resumen, file.path(OUT_DIR, "resumen_dispersion.csv"), row.names = FALSE)
+knitr::kable(head(resumen, 15),
+             caption = "Celdas con mayor dispersión entre proyectos", digits = 3)
+```

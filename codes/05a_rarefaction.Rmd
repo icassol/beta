@@ -1,0 +1,240 @@
+---
+title: "Invarianza por rarefacción de los parámetros del modelo"
+subtitle: "¿alpha medio mide composición o profundidad de secuenciación?"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# 1. Pregunta
+
+`alpha_medio = (alpha_pos + alpha_neg)/2` correlaciona 0.68 con la profundidad
+por taxón (lecturas del par / Ntotal). Si alpha_medio mide cómo está
+concentrado el cambio composicional, tiene que sobrevivir a la rarefacción:
+llevando todas las muestras a la misma profundidad, cada par tiene que
+conservar su alpha_medio. Si lo que medía era profundidad, la rarefacción lo
+cambia y la asociación con la profundidad original desaparece.
+
+Diseño, por cohorte:
+
+- Profundidad común D = percentil 10 de las muestras que participan en los
+  pares del cache; las muestras con menos lecturas se descartan.
+- 2000 pares (con ambas muestras ≥ D), sacados de los pares del cache.
+- Dos rarefacciones independientes (`vegan::rrarefy`) y recálculo de los 13
+  parámetros con la misma función que `01_parameters_and_convergence.Rmd`.
+
+Tres preguntas, para alpha_medio y, como referencia, para mass, A = pi_pos − pi_neg y pi0:
+
+1. **Estabilidad**: ρ(original, rarefiado). ¿Ordena los pares igual?
+2. **Repetibilidad**: ρ(rarefacción 1, rarefacción 2). Techo de la estabilidad:
+   lo que se pierde por el azar del submuestreo.
+3. **Profundidad**: ρ(parámetro, log profundidad original del par), antes y
+   después, controlando Ntotal original. Después de rarefiar el parámetro no
+   "ve" la profundidad: si la asociación persiste, viene de la composición.
+
+```{r config}
+paquetes <- c("data.table", "dplyr", "tidyr", "ggplot2", "vegan")
+faltantes <- paquetes[!paquetes %in% rownames(installed.packages())]
+if (length(faltantes) > 0) install.packages(faltantes)
+library(data.table); library(dplyr); library(tidyr); library(ggplot2); library(vegan)
+
+# Raiz del proyecto: la carpeta que tiene los datos, data/files_tsv/ (repositorio,
+# con este archivo en codes/) o datos_tsv/ (copia local). Caches y salidas se escriben ahi.
+RAIZ <- Find(function(d) dir.exists(file.path(d, "data", "files_tsv")) ||
+                         dir.exists(file.path(d, "datos_tsv")),
+             c(".", "..", "../.."))
+if (is.null(RAIZ)) stop("No encuentro data/files_tsv/ ni datos_tsv/ aqui ni en las carpetas de arriba")
+DATA_DIR <- if (dir.exists(file.path(RAIZ, "data", "files_tsv"))) {
+  file.path(RAIZ, "data", "files_tsv") } else file.path(RAIZ, "datos_tsv")
+CACHE_DIR     <- file.path(RAIZ, "cache_metricas")
+CACHE_INC_DIR <- file.path(RAIZ, "cache_incidencia")
+CACHE_RAR_DIR <- file.path(RAIZ, "cache_rarefaccion")
+OUT_DIR       <- file.path(RAIZ, "outputs_rarefaccion")
+dir.create(CACHE_RAR_DIR, showWarnings = FALSE); dir.create(OUT_DIR, showWarnings = FALSE)
+
+TOPE_PARES       <- 30000
+VERSION_METRICAS <- "v1"
+VERSION_INC      <- "i1"
+VERSION_RAR      <- "r1"
+EPSILON          <- 1e-4     # el mismo de 01_parameters_and_convergence.Rmd
+N_PARES          <- 2000
+CUANTIL_D        <- 0.10     # profundidad común = percentil 10
+N_REP            <- 2
+
+archivos_tsv <- c(
+  infant_singapore_106 = "106_infant_singapore.tsv", rural_af_urban_usa_126 = "126rural_af_urban_usa.tsv",
+  cameroon_147 = "147_cameroon.tsv", italian_153 = "153_italian.tsv", lcarb_lfat_161 = "161_lcarb_lfat.tsv",
+  healthy_fibers_174 = "174_healthy_fibers.tsv", infant_192 = "192_infant.tsv", obese_23 = "23_obese.tsv",
+  citizen_248 = "248_citizen.tsv", asian_346 = "346_asian.tsv", hadza_350 = "350_hadza.tsv",
+  healthy_japanese_367 = "367_healthy_japanese.tsv", swedish_471 = "471_swedish.tsv")
+proyectos <- names(archivos_tsv)
+```
+
+# 2. Funciones
+
+```{r funciones}
+# Copias de 01_parameters_and_convergence.Rmd (Fase 0: unificar en R/metricas.R)
+leer_archivo_seguro <- function(url_o_path) {
+  primera <- readLines(url_o_path, n = 1)
+  if (startsWith(trimws(primera), "#")) fread(url_o_path, skip = 1) else fread(url_o_path)
+}
+obtener_muestras_validas <- function(archivo) {
+  cand <- colnames(archivo)[-1]
+  cand <- cand[sapply(archivo[, ..cand], is.numeric)]
+  cand <- cand[!duplicated(cand)]
+  cand[sapply(cand, function(cn) sum(archivo[[cn]], na.rm = TRUE)) > 0]
+}
+
+# Los 13 parámetros de calcular_metricas_par() (01_parameters_and_convergence.Rmd), sin las distancias
+parametros_par <- function(s1, s2, epsilon = EPSILON) {
+  p1 <- s1 / sum(s1); p2 <- s2 / sum(s2)
+  delta   <- p1 - p2
+  delta_f <- delta[!(p1 == 0 & p2 == 0)]
+  idx_central <- which(abs(delta_f) <= epsilon)
+  idx_pos     <- which(delta_f >  epsilon)
+  idx_neg     <- which(delta_f < -epsilon)
+  Ntotal <- length(delta_f)
+  ajustar <- function(v) {
+    if (length(v) < 2) return(list(scale = 0, alpha = 0))
+    vo <- sort(v, decreasing = TRUE); r <- seq_along(vo)
+    x <- log(r); y <- log(vo)
+    if (var(x) == 0) return(list(scale = 0, alpha = 0))
+    b1 <- cov(x, y) / var(x); b0 <- mean(y) - b1 * mean(x)
+    list(scale = exp(b0), alpha = -b1)
+  }
+  pp <- ajustar(delta_f[idx_pos]); pn <- ajustar(abs(delta_f[idx_neg]))
+  c(Ntotal = Ntotal, pi0 = length(idx_central) / Ntotal, n_0 = length(idx_central),
+    mass = sum(delta_f[idx_pos]), mass_0 = sum(abs(delta_f[idx_central])),
+    n_pos = length(idx_pos), pi_pos = length(idx_pos) / Ntotal,
+    scale_pos = pp$scale, alpha_pos = pp$alpha,
+    n_neg = length(idx_neg), pi_neg = length(idx_neg) / Ntotal,
+    scale_neg = pn$scale, alpha_neg = pn$alpha)
+}
+
+rarefaccion_proyecto <- function(nm) {
+  sufijo <- paste0(nm, "_", TOPE_PARES, "_", VERSION_METRICAS)
+  f_rar  <- file.path(CACHE_RAR_DIR, paste0(sufijo, "_", VERSION_RAR, ".rds"))
+  if (file.exists(f_rar)) return(readRDS(f_rar))
+
+  m <- readRDS(file.path(CACHE_DIR, paste0(sufijo, ".rds")))
+  archivo  <- leer_archivo_seguro(file.path(DATA_DIR, archivos_tsv[[nm]]))
+  muestras <- obtener_muestras_validas(archivo)
+  X <- as.matrix(archivo[, ..muestras]); X[is.na(X)] <- 0
+  N <- colSums(X)
+
+  # chequeo: la copia de la función reproduce el cache
+  for (k in 1:5) {
+    v <- parametros_par(X[, m$.m1[k]], X[, m$.m2[k]])
+    stopifnot(isTRUE(all.equal(unname(v), unname(unlist(m[k, names(v)])), tolerance = 1e-8)))
+  }
+
+  en_pares <- unique(c(m$.m1, m$.m2))
+  D <- floor(quantile(N[en_pares], CUANTIL_D))
+  ok <- which(N[m$.m1] >= D & N[m$.m2] >= D & m$bray > 0)
+  set.seed(1)
+  fila <- if (length(ok) > N_PARES) sample(ok, N_PARES) else ok
+  pares <- m[fila, ]
+  usadas <- unique(c(pares$.m1, pares$.m2))
+
+  out <- data.frame(fila = fila, prof_orig = N[pares$.m1] + N[pares$.m2],
+                    pares[, c("Ntotal", "pi0", "mass", "pi_pos", "pi_neg", "alpha_pos", "alpha_neg")])
+  for (rep in seq_len(N_REP)) {
+    set.seed(100 + rep)
+    R <- t(rrarefy(t(X[, usadas]), D))        # rrarefy: muestras en filas
+    P <- t(mapply(function(a, b) parametros_par(R[, a], R[, b]), pares$.m1, pares$.m2))
+    P <- as.data.frame(P)[, c("Ntotal", "pi0", "mass", "pi_pos", "pi_neg", "alpha_pos", "alpha_neg")]
+    names(P) <- paste0(names(P), "_r", rep)
+    out <- cbind(out, P)
+  }
+  attr(out, "D") <- D
+  attr(out, "descartadas") <- mean(N[en_pares] < D)
+  saveRDS(out, f_rar)
+  out
+}
+```
+
+# 3. Cálculo (pesado, una sola vez)
+
+```{r cache-rarefaccion, cache=TRUE}
+rar <- lapply(setNames(proyectos, proyectos), rarefaccion_proyecto)
+```
+
+# 4. Resultados
+
+```{r resultados}
+derivar <- function(d, suf) {
+  data.frame(alpha_medio = (d[[paste0("alpha_pos", suf)]] + d[[paste0("alpha_neg", suf)]]) / 2,
+             mass = d[[paste0("mass", suf)]],
+             A    = d[[paste0("pi_pos", suf)]] - d[[paste0("pi_neg", suf)]],
+             pi0  = d[[paste0("pi0", suf)]],
+             Ntotal = d[[paste0("Ntotal", suf)]])
+}
+sp <- function(x, y) cor(x, y, method = "spearman")
+# Spearman parcial: residuos de rangos
+sp_parcial <- function(x, y, z) cor(resid(lm(rank(x) ~ rank(z))), resid(lm(rank(y) ~ rank(z))))
+fisher <- function(r, n) tanh(sum(atanh(pmin(pmax(r, -.9999), .9999)) * (n - 3)) / sum(n - 3))
+
+PARS <- c("alpha_medio", "mass", "A", "pi0")
+tabla <- bind_rows(lapply(names(rar), function(nm) {
+  d <- rar[[nm]]
+  o <- derivar(d, ""); r1 <- derivar(d, "_r1"); r2 <- derivar(d, "_r2")
+  lp <- log(d$prof_orig)
+  bind_rows(lapply(PARS, function(p) data.frame(
+    proyecto = nm, parametro = p, n = nrow(d), D = attr(d, "D"),
+    descartadas = attr(d, "descartadas"),
+    estabilidad   = sp(o[[p]], r1[[p]]),
+    repetibilidad = sp(r1[[p]], r2[[p]]),
+    prof_antes    = sp_parcial(o[[p]],  lp, o$Ntotal),
+    prof_despues  = sp_parcial(r1[[p]], lp, o$Ntotal),
+    prof_taxon_antes   = sp(o[[p]],  d$prof_orig / o$Ntotal),
+    prof_taxon_despues = sp(r1[[p]], d$prof_orig / o$Ntotal))))
+}))
+write.csv(tabla, file.path(OUT_DIR, "rarefaccion_por_cohorte.csv"), row.names = FALSE)
+
+resumen <- tabla %>%
+  dplyr::group_by(parametro) %>%
+  dplyr::summarise(dplyr::across(c(estabilidad, repetibilidad, prof_antes, prof_despues,
+                                   prof_taxon_antes, prof_taxon_despues),
+                                 ~ fisher(.x, n)),
+                   estabilidad_min = min(tabla$estabilidad[tabla$parametro == dplyr::first(parametro)]),
+                   .groups = "drop")
+write.csv(resumen, file.path(OUT_DIR, "rarefaccion_resumen.csv"), row.names = FALSE)
+knitr::kable(resumen, digits = 2,
+             caption = "Combinado entre cohortes (Fisher z). prof_* = parcial con log(profundidad original), controlando Ntotal original.")
+knitr::kable(tabla %>% dplyr::filter(parametro == "alpha_medio") %>%
+               dplyr::select(proyecto, D, descartadas, estabilidad, repetibilidad,
+                             prof_antes, prof_despues, prof_taxon_antes, prof_taxon_despues),
+             digits = 2, caption = "alpha_medio por cohorte")
+```
+
+# 5. Figura
+
+```{r figura, fig.width=10, fig.height=5}
+larga <- tabla %>%
+  dplyr::select(proyecto, parametro, estabilidad, repetibilidad, prof_antes, prof_despues) %>%
+  tidyr::pivot_longer(-c(proyecto, parametro), names_to = "medida", values_to = "r") %>%
+  dplyr::mutate(
+    medida = factor(medida, levels = c("estabilidad", "repetibilidad", "prof_antes", "prof_despues"),
+                    labels = c("Estabilidad\nρ(original, rarefiado)", "Repetibilidad\nρ(rarefacción 1, 2)",
+                               "Profundidad, antes\nparcial con log(lecturas) | Ntotal",
+                               "Profundidad, después\nparcial con log(lecturas) | Ntotal")),
+    parametro = factor(parametro, levels = PARS,
+                       labels = c("(alpha_pos + alpha_neg)/2", "mass", "pi_pos − pi_neg", "pi0")))
+
+g <- ggplot(larga, aes(x = parametro, y = r)) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_boxplot(outlier.shape = NA, fill = "grey92", width = 0.6) +
+  geom_point(position = position_jitter(width = 0.12, height = 0, seed = 1), size = 1.4, alpha = 0.7) +
+  facet_wrap(~ medida, nrow = 1) +
+  coord_cartesian(ylim = c(-1, 1)) +
+  theme_minimal(base_size = 10) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1),
+        plot.margin = margin(5.5, 5.5, 5.5, 40)) +
+  labs(title = "Invarianza por rarefacción (cada punto = una cohorte)",
+       subtitle = "Rarefacción al percentil 10 de profundidad de cada cohorte; 2000 pares por cohorte; Spearman",
+       x = NULL, y = "r de Spearman")
+ggsave(file.path(OUT_DIR, "rarefaccion.png"), g, width = 10, height = 5, dpi = 300)
+g
+```
