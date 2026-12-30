@@ -39,7 +39,7 @@ The computational analysis was performed in R and includes:
 - Assessment of pairwise sampling convergence.
 - Practical applications to biological datasets.
 
-The analysis scripts, reusable model functions and figure-generation workflows are being organized for the manuscript release.
+The analysis code is in `codes/`, whose README lists the order in which the files are run and what each one produces. The figures of the manuscript are in `figures/`.
 
 ## Software requirements
 
@@ -50,7 +50,7 @@ The analysis was developed in [R](https://www.r-project.org/), primarily using t
 - `edgeR`
 - `metafor`
 
-Detailed software requirements and instructions for reproducing the analyses will accompany the complete code release.
+The package versions used and the instructions for reproducing the analyses are given in `codes/README.md`.
 
 ## Citation
 
